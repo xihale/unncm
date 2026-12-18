@@ -133,7 +133,18 @@ class FileConverter(
 
             // Fetch richer metadata after native decryption has validated the input.
             // 歌词无法内嵌于 NCM，必须始终请求；封面在内嵌时直接复用，省一次下载。
-            val apiMetadata = fetchMetadata(baseName, fetchCover = ncmInfo.cover == null, fetchLyrics = true)
+            // 搜索结果只有与 NCM 内嵌的标题、歌手对得上才采用，对不上就只用内嵌信息（#5）。
+            val embedded = MusicMetadata(
+                title = ncmInfo.title ?: "",
+                artist = ncmInfo.artist.joinToString("/"),
+                album = ncmInfo.album ?: ""
+            )
+            val apiMetadata = fetchMetadata(
+                fileName = baseName,
+                known = embedded,
+                fetchCover = ncmInfo.cover == null,
+                fetchLyrics = true
+            )
             val finalMetadata = mergeMetadata(ncmInfo, apiMetadata, baseName)
 
             val ext = ncmInfo.format
@@ -184,13 +195,14 @@ class FileConverter(
             }
 
             val apiMetadata = fetchMetadata(
-                keyword = baseName,
+                fileName = baseName,
+                known = analysis.existingTags,
                 fetchCover = needs.needCover,
                 fetchLyrics = needs.needLyrics
             )
 
             if (apiMetadata == null) {
-                logger.w("Failed to fetch metadata from API for: $originalName, skipping enhancement.")
+                logger.w("No applicable metadata from API for: $originalName, skipping enhancement.")
                 return ConversionResult.Success
             }
 
@@ -277,8 +289,30 @@ class FileConverter(
             get() = needTitle || needArtist || needAlbum || needLyrics || needCover
     }
 
-    private suspend fun fetchMetadata(keyword: String, fetchCover: Boolean, fetchLyrics: Boolean): ExtendedMusicMetadata? {
-        return NeteaseApiService.getCompleteMetadata(keyword, fetchCover, fetchLyrics).getOrNull()
+    /**
+     * 按文件名搜索并下载网易云元数据。搜索结果与文件自身信息（内嵌标签，没有则看文件名）
+     * 对不上时返回 null：宁可不写，也不把别的歌的标题、歌手、歌词、封面安到这一首上（#5）。
+     *
+     * @param fileName 不含扩展名的文件名，同时作为搜索关键词
+     * @param known 文件自身已知的元数据，空白字段表示未知
+     */
+    private suspend fun fetchMetadata(
+        fileName: String,
+        known: MusicMetadata,
+        fetchCover: Boolean,
+        fetchLyrics: Boolean
+    ): ExtendedMusicMetadata? {
+        val fetched = NeteaseApiService.getCompleteMetadata(fileName, fetchCover, fetchLyrics).getOrNull()
+            ?: return null
+
+        if (!MetadataMatcher.isConfidentMatch(fileName, known, fetched.metadata)) {
+            logger.w(
+                "Search result '${fetched.metadata.title}' - '${fetched.metadata.artist}' " +
+                    "does not match '$fileName' well enough, not applied"
+            )
+            return null
+        }
+        return fetched
     }
 
     private fun mergeRegularAudioMetadata(
